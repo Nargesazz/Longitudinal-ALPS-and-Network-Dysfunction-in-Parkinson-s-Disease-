@@ -1,0 +1,823 @@
+# ==============================================================================
+# Title:       Network-Based Regression and Latent Growth Curve Analysis
+# Description: Longitudinal connectivity analysis comparing PD patients and
+#              healthy controls using NBR (three models: full cohort, PD-only,
+#              control-only) followed by latent growth curve modelling on
+#              significant edges identified in the PD-only NBR model.
+# Authors:     [Author Name(s)]
+# Date:        2024
+# License:     MIT
+#
+# Dependencies:
+#   NBR, nlme, lattice, parallel, lavaan, dplyr, ggplot2, knitr, tidyr,
+#   patchwork
+#
+# Usage:
+#   1. Set all paths and parameters in the USER CONFIGURATION block below.
+#   2. Source the script: source("nbr_lgc_analysis.R")
+#   3. Outputs are written to OUTPUT_DIR.
+#
+# Input:
+#   - data_path         : CSV file with subject-level connectivity and clinical
+#                         variables (one row per session per subject).
+#   - region_names_path : Plain-text file listing ROI names (one per line,
+#                         optionally "index: name" format).
+#
+# Output:
+#   - visit_summary_by_group.csv
+#   - figure0_average_network.png
+#   - nbr_fullcohort_results.csv / nbr_pd_only_results.csv /
+#     nbr_control_only_results.csv
+#   - nbr_effect_sizes_fullcohort.csv / nbr_effect_sizes_pd_only.csv /
+#     nbr_effect_sizes_control_only.csv
+#   - figure_pvalue_stability_<model>.png (full, pd, ctrl)
+#   - lgc_all_results.csv / lgc_significant_results.csv
+#   - nbr_lgc_results_corrected.RData
+# ==============================================================================
+
+
+# ==============================================================================
+# Libraries
+# ==============================================================================
+
+library(NBR)
+library(nlme)
+library(lattice)
+library(parallel)
+library(lavaan)
+library(dplyr)
+library(ggplot2)
+library(knitr)
+library(tidyr)
+library(patchwork)
+
+
+# ==============================================================================
+# USER CONFIGURATION
+# Set all paths and analysis parameters here before running the script.
+# ==============================================================================
+
+# --- Input paths ---
+DATA_PATH         <- "/path/to/data150-control-PD.csv"
+REGION_NAMES_PATH <- "/path/to/region_names.txt"
+
+# --- Output directory (trailing slash optional) ---
+OUTPUT_DIR <- "."   # Default: write outputs to the working directory
+
+# --- NBR permutation count ---
+N_PERM <- 1000
+
+# --- LGC significance threshold ---
+LGC_ALPHA <- 0.01
+
+# --- Random seed for reproducibility ---
+RANDOM_SEED <- 42
+
+
+# ==============================================================================
+# Section 0: Data Loading
+# ==============================================================================
+
+data <- read.csv(DATA_PATH, stringsAsFactors = FALSE, check.names = FALSE)
+
+raw_lines <- readLines(REGION_NAMES_PATH)
+raw_lines <- raw_lines[nzchar(trimws(raw_lines))]
+
+# Parse region names: support both "index: name" and bare-name formats
+if (any(grepl(":", raw_lines))) {
+  parts <- strsplit(raw_lines, ":", fixed = TRUE)
+  region_names <- data.frame(
+    Index       = as.integer(trimws(sapply(parts, `[`, 1))),
+    Region_Name = trimws(sapply(parts, function(x) paste(x[-1], collapse = ":"))),
+    stringsAsFactors = FALSE
+  )
+  region_names <- region_names[!is.na(region_names$Index), ]
+} else {
+  is_region <- grepl("[.\\-]|[0-9]", raw_lines)
+  if (sum(is_region) == 0) raw_lines <- raw_lines[-1] else raw_lines <- raw_lines[is_region]
+  region_names <- data.frame(
+    Index       = seq_along(raw_lines),
+    Region_Name = trimws(raw_lines),
+    stringsAsFactors = FALSE
+  )
+}
+
+message(sprintf("Loaded %d region names | Data: %d rows x %d cols",
+                nrow(region_names), nrow(data), ncol(data)))
+
+
+# ==============================================================================
+# Section 1: Variable Preparation
+# ==============================================================================
+
+data$Group <- as.factor(data$Group)
+message("Group distribution:"); print(table(data$Group))
+
+# Map session labels to a numeric relative time axis.
+# PD:      ses-01=0, ses-02=1, ses-03=2  (three visits)
+# Control: ses-01=0, ses-04=1            (two visits)
+pd_session_map      <- c("ses-01" = 0, "ses-02" = 1, "ses-03" = 2)
+control_session_map <- c("ses-01" = 0, "ses-04" = 1)
+
+data$Time_Relative <- NA_real_
+data$Time_Relative[data$Group == "PD"]      <- pd_session_map[data$Session[data$Group == "PD"]]
+data$Time_Relative[data$Group == "Control"] <- control_session_map[data$Session[data$Group == "Control"]]
+
+if (any(is.na(data$Time_Relative))) {
+  warning("Unmapped sessions: ",
+          paste(unique(data[is.na(data$Time_Relative), c("Group", "Session")]), collapse = " "))
+}
+
+message("Time_Relative by Group x Session:")
+print(table(data$Group, data$Time_Relative, useNA = "ifany"))
+
+# Detect PD-specific clinical columns; handle common naming variants
+np3_col  <- if ("NP3TOT-ON"        %in% colnames(data)) "NP3TOT-ON"        else NULL
+dd_col   <- if ("Disease_Duration" %in% colnames(data)) "Disease_Duration" else NULL
+ledd_col <- if ("LEDD"             %in% colnames(data)) "LEDD"             else
+            if ("ledd"             %in% colnames(data)) "ledd"             else
+            if ("LED"              %in% colnames(data)) "LED"              else NULL
+
+message(sprintf("NP3TOT-ON column : %s", ifelse(is.null(np3_col),  "NOT FOUND", np3_col)))
+message(sprintf("Disease_Duration : %s", ifelse(is.null(dd_col),   "NOT FOUND", dd_col)))
+message(sprintf("LEDD column      : %s", ifelse(is.null(ledd_col), "NOT FOUND - will be skipped", ledd_col)))
+
+# Identify edge columns by the dot-separator convention (e.g., "L.C-L.TP");
+# explicitly exclude known clinical variable names to avoid contamination
+clinical_exact <- c("Subject", "Group", "Sex", "Session", "Age", "Age_Baseline",
+                    "Total_CP_Volume", "CP_Volume", "LH_CP_Volume", "RH_CP_Volume",
+                    "ETIV", "alps", "alps_L", "alps_R",
+                    "Disease_Duration", "NP3TOT-ON", "NP3TOT-OFF", "PVS_volume",
+                    "CP_Volume_Normalized", "Time_Relative", "LEDD", "ledd", "LED")
+net_cols <- setdiff(colnames(data)[grepl("\\.", colnames(data))], clinical_exact)
+net      <- data[, net_cols, drop = FALSE]
+message(sprintf("Extracted %d connectivity edge columns.", ncol(net)))
+
+# Derive nnodes from region_names; fall back to reverse-engineering from edge count
+# when the file contains fewer entries than expected (e.g., partial atlas labelling)
+nnodes         <- nrow(region_names)
+expected_edges <- nnodes * (nnodes - 1L) / 2L
+actual_edges   <- ncol(net)
+
+if (expected_edges - actual_edges > 100) {
+  best_n     <- round((1 + sqrt(1 + 8 * actual_edges)) / 2)
+  candidates <- unique(c(floor(best_n), ceiling(best_n)))
+  diffs      <- sapply(candidates, function(n) abs(n * (n - 1) / 2 - actual_edges))
+  nnodes     <- candidates[which.min(diffs)]
+  message(sprintf("nnodes overridden to %d (triangle = %d)", nnodes, nnodes * (nnodes - 1) / 2))
+}
+expected_edges <- nnodes * (nnodes - 1L) / 2L
+message(sprintf("nnodes=%d | expected=%d | actual=%d | missing=%d",
+                nnodes, expected_edges, actual_edges, expected_edges - actual_edges))
+
+# NBR requires a square triangular edge matrix; pad with grand-mean noise when
+# the data are missing a small number of edges
+if (actual_edges != expected_edges) {
+  n_missing  <- expected_edges - actual_edges
+  grand_mean <- mean(as.matrix(net), na.rm = TRUE)
+  set.seed(RANDOM_SEED)
+  pad_mat <- matrix(
+    grand_mean + rnorm(nrow(net) * n_missing, 0, 1e-6),
+    nrow = nrow(net), ncol = n_missing
+  )
+  colnames(pad_mat) <- paste0("padded_edge_", seq_len(n_missing))
+  net <- cbind(net, as.data.frame(pad_mat))
+  message(sprintf("Padded %d columns (grand mean = %.4f).", n_missing, grand_mean))
+}
+
+# Replace fully missing columns with the grand mean rather than propagating NAs
+all_na_cols <- which(colSums(is.na(net)) == nrow(net))
+if (length(all_na_cols) > 0) {
+  grand_mean <- mean(as.matrix(net[, -all_na_cols]), na.rm = TRUE)
+  net[, all_na_cols] <- grand_mean
+  message(sprintf("Replaced %d all-NA columns with grand mean.", length(all_na_cols)))
+}
+
+# NBR parses column names inside formula strings; replace hyphens with safe IDs
+net_col_names_orig <- colnames(net)
+colnames(net) <- sprintf("e%05d", seq_len(ncol(net)))
+
+# Utility: standardise a numeric vector; centre only when SD is near zero
+safe_scale <- function(x) {
+  x  <- as.numeric(x)
+  mn <- mean(x, na.rm = TRUE)
+  s  <- sd(x, na.rm = TRUE)
+  if (is.na(s) || s < 1e-10) {
+    message("  (near-zero SD, centering only)")
+    return(x - mn)
+  }
+  (x - mn) / s
+}
+
+# Utility: replace NAs with column mean before scaling
+impute_mean <- function(x) { x[is.na(x)] <- mean(x, na.rm = TRUE); x }
+
+# Identify subject identifier column using common naming conventions
+subj_candidates <- c("Subject", "subject", "sub", "SubjectID", "participant",
+                     "participant_id", "ID", "id", "Subjects")
+subj_col <- subj_candidates[subj_candidates %in% colnames(data)][1]
+if (is.na(subj_col)) {
+  subj_col <- colnames(data)[sapply(data, function(x) is.character(x) | is.factor(x))][1]
+  warning(sprintf("Subject ID column not found by name; using first character column: '%s'", subj_col))
+} else {
+  message(sprintf("Subject column: '%s'", subj_col))
+}
+
+# Assemble the master individual-level data frame.
+# CP_Volume is intentionally excluded (not a predictor of interest).
+# PD-specific clinical variables are NA for controls by design.
+idata <- data.frame(
+  subj          = as.factor(data[[subj_col]]),
+  Group         = as.factor(data$Group),
+  Sex           = as.factor(data$Sex),
+  Session       = data$Session,
+  Age           = impute_mean(data$Age),
+  alps          = impute_mean(data$alps),
+  Time_Relative = data$Time_Relative,
+  stringsAsFactors = FALSE
+)
+
+idata$Disease_Duration <- if (!is.null(dd_col))   data[[dd_col]]   else NA_real_
+idata$NP3TOT_OFF        <- if (!is.null(np3_col))  data[[np3_col]]  else NA_real_
+idata$LEDD              <- if (!is.null(ledd_col)) data[[ledd_col]] else NA_real_
+
+# Scale shared predictors across the full sample for the full-cohort NBR model
+message("Scaling shared predictors (Age, alps) globally:")
+message("  Age:  ")
+idata$Age  <- safe_scale(idata$Age)
+message("  alps: ")
+idata$alps <- safe_scale(idata$alps)
+
+message("Scaled predictor summaries (mean ~ 0, SD ~ 1):")
+print(round(sapply(idata[, c("Age", "alps")],
+                   function(x) c(mean = mean(x, na.rm = TRUE), sd = sd(x, na.rm = TRUE))), 4))
+
+sex_levels <- levels(droplevels(idata$Sex))
+use_sex    <- length(sex_levels) > 1
+message(sprintf("Sex levels: %s | use_sex = %s", paste(sex_levels, collapse = ","), use_sex))
+sex_term   <- if (use_sex) "+ Sex" else ""
+
+message("Sample size per Group x Time_Relative:")
+print(table(idata$Group, idata$Time_Relative, useNA = "ifany"))
+
+# Descriptive summary table saved for reporting
+visit_summary <- idata %>%
+  group_by(Group, Time_Relative) %>%
+  summarise(
+    N           = n(),
+    Age_mean_SD = sprintf("%.1f (%.1f)", mean(Age, na.rm = TRUE), sd(Age, na.rm = TRUE)),
+    Disease_Dur = sprintf("%.1f (%.1f)", mean(Disease_Duration, na.rm = TRUE), sd(Disease_Duration, na.rm = TRUE)),
+    UPDRS3_ON   = sprintf("%.1f (%.1f)", mean(NP3TOT_OFF, na.rm = TRUE), sd(NP3TOT_OFF, na.rm = TRUE)),
+    LEDD_mean   = sprintf("%.0f (%.0f)", mean(LEDD, na.rm = TRUE), sd(LEDD, na.rm = TRUE)),
+    alps_mean   = sprintf("%.3f (%.3f)", mean(alps, na.rm = TRUE), sd(alps, na.rm = TRUE)),
+    .groups     = "drop"
+  )
+print(knitr::kable(visit_summary, format = "simple"))
+write.csv(visit_summary, file.path(OUTPUT_DIR, "visit_summary_by_group.csv"), row.names = FALSE)
+
+
+# ==============================================================================
+# Section 2: Average Network Figure
+# ==============================================================================
+
+avg_mx <- matrix(0, nnodes, nnodes)
+avg_mx[upper.tri(avg_mx)] <- apply(net, 2, function(x) mean(x, na.rm = TRUE))
+avg_mx <- avg_mx + t(avg_mx)
+flim   <- max(abs(avg_mx), na.rm = TRUE)
+
+png(file.path(OUTPUT_DIR, "figure0_average_network.png"), width = 800, height = 700, res = 100)
+print(levelplot(avg_mx,
+  main = list(sprintf("Average Network (N = %d obs)", nrow(net)), cex = 1.5),
+  at   = seq(-flim, flim, length.out = 100)))
+dev.off()
+
+
+# ==============================================================================
+# Section 3: NBR Pre-flight Tester
+# ==============================================================================
+
+# Validate that a given lme formula converges on a single representative edge
+# before committing to a full 1000-permutation NBR run
+nbr_preflight <- function(idata_nbr, net_subset, formula_str, rdm_str, label) {
+  message(sprintf("\n--- Pre-flight: %s ---", label))
+  message(sprintf("  Formula: %s | Random: %s", formula_str, rdm_str))
+  message(sprintf("  idata: %d rows, columns: %s",
+                  nrow(idata_nbr), paste(names(idata_nbr), collapse = ", ")))
+  message("  NA counts:"); print(colSums(is.na(idata_nbr)))
+
+  first_ok    <- which(colSums(is.na(net_subset)) < nrow(net_subset))[1]
+  test_df     <- idata_nbr
+  test_df$y   <- as.numeric(net_subset[, first_ok])
+
+  ok <- tryCatch({
+    fit <- nlme::lme(
+      as.formula(paste("y", formula_str)),
+      random    = as.formula(rdm_str),
+      data      = test_df,
+      na.action = na.exclude,
+      control   = nlme::lmeControl(opt = "optim", msMaxIter = 200)
+    )
+    message("  lme: OK")
+    print(summary(fit)$tTable)
+    TRUE
+  }, error = function(e) {
+    message(sprintf("  lme FAILED: %s", conditionMessage(e)))
+    FALSE
+  })
+
+  if (!ok) stop(sprintf("Pre-flight FAILED for %s. See messages above.", label))
+  message(sprintf("Pre-flight PASSED: %s", label))
+}
+
+
+# ==============================================================================
+# Section 4: NBR Model 1 — Full Cohort
+# Predictors: Group * Time_Relative + Sex + Age + alps
+# LEDD, Disease_Duration, and NP3TOT_OFF are PD-specific and excluded here
+# to avoid listwise deletion of all control observations.
+# ==============================================================================
+
+message("\n=== NBR Model 1: Full Cohort ===")
+formula_full  <- paste("~ Group * Time_Relative", sex_term, "+ Age + alps")
+nbr_cols_full <- c("subj", "Group", "Time_Relative", "Age", "alps")
+if (use_sex) nbr_cols_full <- c(nbr_cols_full, "Sex")
+idata_nbr_full <- idata[, nbr_cols_full]
+stopifnot(names(idata_nbr_full)[1] == "subj")
+
+nbr_preflight(idata_nbr_full, net, formula_full, "~1|subj", "Full Cohort")
+
+message(sprintf("Model: %s | Random: ~1|subj | Permutations: %d", formula_full, N_PERM))
+nbr_result_full <- nbr_lme_aov(
+  net       = net,
+  nnodes    = nnodes,
+  idata     = idata_nbr_full,
+  nperm     = N_PERM,
+  nudist    = TRUE,
+  mod       = formula_full,
+  rdm       = "~1|subj",
+  cores     = max(1L, parallel::detectCores() - 1L),
+  na.action = na.exclude
+)
+
+message("\n--- NBR Full Cohort Results ---")
+fwe_full_flat <- do.call(rbind, nbr_result_full$fwe)
+print(fwe_full_flat)
+write.csv(fwe_full_flat, file.path(OUTPUT_DIR, "nbr_fullcohort_results.csv"), row.names = FALSE)
+
+
+# ==============================================================================
+# Section 5: NBR Model 2 — PD Only
+# Predictors: Time_Relative + Sex + Age + alps + Disease_Duration + NP3TOT_OFF
+#             [+ LEDD when available with sufficient observations]
+# Predictors are re-scaled within the PD subset to maximise within-group
+# variance captured and avoid influence from the control distribution.
+# ==============================================================================
+
+message("\n=== NBR Model 2: PD Only ===")
+
+idata_pd      <- idata[idata$Group == "PD", ]
+net_pd        <- net[idata$Group == "PD", ]
+idata_pd$Group <- droplevels(idata_pd$Group)
+
+message("  Scaling PD-specific and shared predictors within PD subset:")
+message("    Disease_Duration: "); idata_pd$Disease_Duration <- safe_scale(idata_pd$Disease_Duration)
+message("    NP3TOT_OFF: ");       idata_pd$NP3TOT_OFF        <- safe_scale(idata_pd$NP3TOT_OFF)
+if (!is.null(ledd_col)) {
+  message("    LEDD: ");           idata_pd$LEDD              <- safe_scale(idata_pd$LEDD)
+}
+message("    Age: ");              idata_pd$Age  <- safe_scale(idata_pd$Age)
+message("    alps: ");             idata_pd$alps <- safe_scale(idata_pd$alps)
+
+use_sex_pd  <- length(levels(droplevels(idata_pd$Sex))) > 1
+sex_term_pd <- if (use_sex_pd) "+ Sex" else ""
+
+# Include LEDD only when there are enough non-missing observations to estimate reliably
+ledd_term_pd <- if (!is.null(ledd_col) && sum(!is.na(idata_pd$LEDD)) > 10) "+ LEDD" else ""
+if (nzchar(ledd_term_pd)) message("LEDD included in PD model.") else message("LEDD skipped (not found or insufficient observations).")
+
+formula_pd <- paste("~ Time_Relative", sex_term_pd,
+                    "+ Age + alps + Disease_Duration + NP3TOT_OFF", ledd_term_pd)
+
+pd_cols <- c("subj", "Time_Relative", "Age", "alps", "Disease_Duration", "NP3TOT_OFF")
+if (use_sex_pd)           pd_cols <- c(pd_cols, "Sex")
+if (nzchar(ledd_term_pd)) pd_cols <- c(pd_cols, "LEDD")
+idata_pd_nbr <- idata_pd[, pd_cols]
+stopifnot(names(idata_pd_nbr)[1] == "subj")
+
+message(sprintf("PD NAs — Disease_Duration: %d  NP3TOT_OFF: %d  LEDD: %d",
+                sum(is.na(idata_pd_nbr$Disease_Duration)),
+                sum(is.na(idata_pd_nbr$NP3TOT_OFF)),
+                if ("LEDD" %in% names(idata_pd_nbr)) sum(is.na(idata_pd_nbr$LEDD)) else NA))
+
+# Test whether a random slope is estimable; fall back to intercept-only if not
+pd_slope_ok <- tryCatch({
+  test_df   <- idata_pd_nbr; test_df$y <- as.numeric(net_pd[, 1])
+  nlme::lme(as.formula(paste("y", formula_pd)),
+            random    = ~ 1 + Time_Relative | subj,
+            data      = test_df, na.action = na.exclude,
+            control   = nlme::lmeControl(opt = "optim", msMaxIter = 200))
+  TRUE
+}, error = function(e) { message(sprintf("  Random slope failed: %s", e$message)); FALSE })
+rdm_pd <- if (pd_slope_ok) "~1+Time_Relative|subj" else "~1|subj"
+message(sprintf("PD random effects structure: %s", rdm_pd))
+
+nbr_preflight(idata_pd_nbr, net_pd, formula_pd, rdm_pd, "PD Only")
+
+message(sprintf("Model: %s | Random: %s | Permutations: %d", formula_pd, rdm_pd, N_PERM))
+nbr_result_pd <- nbr_lme_aov(
+  net       = net_pd,
+  nnodes    = nnodes,
+  idata     = idata_pd_nbr,
+  nperm     = N_PERM,
+  nudist    = TRUE,
+  mod       = formula_pd,
+  rdm       = rdm_pd,
+  cores     = max(1L, parallel::detectCores() - 1L),
+  na.action = na.exclude
+)
+
+message("\n--- NBR PD-Only Results ---")
+fwe_pd_flat <- do.call(rbind, nbr_result_pd$fwe)
+print(fwe_pd_flat)
+write.csv(fwe_pd_flat, file.path(OUTPUT_DIR, "nbr_pd_only_results.csv"), row.names = FALSE)
+
+
+# ==============================================================================
+# Section 6: NBR Model 3 — Control Only
+# Predictors: Time_Relative + Sex + Age + alps
+# Controls have two visits only; a random intercept is sufficient and a random
+# slope would be unidentifiable.
+# ==============================================================================
+
+message("\n=== NBR Model 3: Control Only ===")
+
+idata_ctrl       <- idata[idata$Group == "Control", ]
+net_ctrl         <- net[idata$Group == "Control", ]
+idata_ctrl$Group <- droplevels(idata_ctrl$Group)
+
+message("  Re-scaling Age and alps within control subset:")
+message("    Age: ");  idata_ctrl$Age  <- safe_scale(idata_ctrl$Age)
+message("    alps: "); idata_ctrl$alps <- safe_scale(idata_ctrl$alps)
+
+use_sex_ctrl  <- length(levels(droplevels(idata_ctrl$Sex))) > 1
+sex_term_ctrl <- if (use_sex_ctrl) "+ Sex" else ""
+
+formula_ctrl   <- paste("~ Time_Relative", sex_term_ctrl, "+ Age + alps")
+ctrl_cols      <- c("subj", "Time_Relative", "Age", "alps")
+if (use_sex_ctrl) ctrl_cols <- c(ctrl_cols, "Sex")
+idata_ctrl_nbr <- idata_ctrl[, ctrl_cols]
+stopifnot(names(idata_ctrl_nbr)[1] == "subj")
+
+message(sprintf("Control N = %d observations across %d subjects",
+                nrow(idata_ctrl_nbr), length(unique(idata_ctrl_nbr$subj))))
+message("Time points per control subject:")
+print(table(table(idata_ctrl_nbr$subj)))
+
+nbr_preflight(idata_ctrl_nbr, net_ctrl, formula_ctrl, "~1|subj", "Control Only")
+
+message(sprintf("Model: %s | Random: ~1|subj | Permutations: %d", formula_ctrl, N_PERM))
+nbr_result_ctrl <- nbr_lme_aov(
+  net       = net_ctrl,
+  nnodes    = nnodes,
+  idata     = idata_ctrl_nbr,
+  nperm     = N_PERM,
+  nudist    = TRUE,
+  mod       = formula_ctrl,
+  rdm       = "~1|subj",
+  cores     = max(1L, parallel::detectCores() - 1L),
+  na.action = na.exclude
+)
+
+message("\n--- NBR Control-Only Results ---")
+fwe_ctrl_flat <- do.call(rbind, nbr_result_ctrl$fwe)
+print(fwe_ctrl_flat)
+write.csv(fwe_ctrl_flat, file.path(OUTPUT_DIR, "nbr_control_only_results.csv"), row.names = FALSE)
+
+
+# ==============================================================================
+# Section 7: Effect Size Extraction and P-value Stability Plots
+# ==============================================================================
+
+# Extract the strongest component per effect from an NBR result object,
+# computing null-distribution CIs from the permutation nudist matrix
+extract_nbr_effect_sizes <- function(nbr_result) {
+  effects_list <- list()
+  fwe_list     <- nbr_result$fwe
+
+  for (effect_name in names(fwe_list)) {
+    fwe_df <- fwe_list[[effect_name]]
+    if (is.null(fwe_df) || nrow(fwe_df) == 0) next
+
+    best_row <- fwe_df[which.max(as.numeric(fwe_df[, "strn"])), , drop = FALSE]
+    strength <- as.numeric(best_row[, "strn"])
+    p_value  <- as.numeric(best_row[, "strnFWE"])
+    n_edges  <- if (effect_name %in% names(nbr_result$components))
+                  nrow(nbr_result$components[[effect_name]]) else NA_integer_
+
+    null_col <- which(names(nbr_result$components) == effect_name)
+    if (length(null_col) > 0 && !is.null(nbr_result$nudist)) {
+      nd    <- nbr_result$nudist[, null_col]
+      ci_lo <- quantile(nd, 0.025, na.rm = TRUE)
+      ci_hi <- quantile(nd, 0.975, na.rm = TRUE)
+    } else {
+      ci_lo <- NA_real_; ci_hi <- NA_real_
+    }
+
+    effects_list[[effect_name]] <- data.frame(
+      Effect      = effect_name,
+      Strength    = strength,
+      CI_Lower    = ci_lo,
+      CI_Upper    = ci_hi,
+      P_Value     = p_value,
+      N_Edges     = n_edges,
+      Significant = p_value < 0.05,
+      stringsAsFactors = FALSE
+    )
+  }
+  do.call(rbind, effects_list)
+}
+
+nbr_effects_full <- extract_nbr_effect_sizes(nbr_result_full)
+nbr_effects_pd   <- extract_nbr_effect_sizes(nbr_result_pd)
+nbr_effects_ctrl <- extract_nbr_effect_sizes(nbr_result_ctrl)
+
+message("\nFull cohort effect sizes:");  print(nbr_effects_full)
+message("\nPD-only effect sizes:");      print(nbr_effects_pd)
+message("\nControl-only effect sizes:"); print(nbr_effects_ctrl)
+
+write.csv(nbr_effects_full, file.path(OUTPUT_DIR, "nbr_effect_sizes_fullcohort.csv"),    row.names = FALSE)
+write.csv(nbr_effects_pd,   file.path(OUTPUT_DIR, "nbr_effect_sizes_pd_only.csv"),       row.names = FALSE)
+write.csv(nbr_effects_ctrl, file.path(OUTPUT_DIR, "nbr_effect_sizes_control_only.csv"),  row.names = FALSE)
+
+# P-value stability plots: cumulative p-value ± Monte Carlo SE over permutations
+# to confirm that N_PERM was sufficient for a stable estimate
+for (mdl_name in c("full", "pd", "ctrl")) {
+  nbr_res    <- switch(mdl_name, full = nbr_result_full, pd = nbr_result_pd, ctrl = nbr_result_ctrl)
+  effect_key <- "Time_Relative"
+  if (!effect_key %in% names(nbr_res$fwe)) next
+
+  fwe_df   <- nbr_res$fwe[[effect_key]]
+  obs_str  <- as.numeric(fwe_df[which.max(as.numeric(fwe_df[, "strn"])), "strn"])
+  comp_idx <- which(names(nbr_res$components) == effect_key)
+  if (length(comp_idx) == 0 || is.null(nbr_res$nudist)) next
+
+  null_str <- nbr_res$nudist[, comp_idx]
+  nperm    <- length(null_str)
+  cumpval  <- cumsum(null_str >= obs_str) / (1:nperm)
+  mepval   <- 2 * sqrt(cumpval * (1 - cumpval) / 1:nperm)
+
+  png(file.path(OUTPUT_DIR, sprintf("figure_pvalue_stability_%s.png", mdl_name)),
+      width = 900, height = 700, res = 100)
+  par(cex.main = 1.5, cex.lab = 1.3, cex.axis = 1.2, mar = c(5, 5, 4, 2))
+  plot(cumpval, type = "l", lwd = 2.5,
+       ylim = c(0, max(0.06, max(cumpval + mepval, na.rm = TRUE))),
+       xlab = "Permutation index", ylab = "p-value",
+       main = sprintf("P-value stability: Time_Relative (%s)", mdl_name))
+  abline(h = 0.05, col = "red", lty = 2, lwd = 2)
+  lines(cumpval + mepval, col = "chartreuse4", lwd = 2)
+  lines(cumpval - mepval, col = "chartreuse4", lwd = 2)
+  legend("topright", c("Cumulative p", "alpha = 0.05", "95% CI"),
+         col = c("black", "red", "chartreuse4"), lty = c(1, 2, 1), lwd = 2, cex = 1.2)
+  dev.off()
+}
+
+
+# ==============================================================================
+# Section 8: Latent Growth Curve Modelling (PD only, Time_Relative component)
+# ==============================================================================
+
+message("\n=== LGC Modelling (PD only, 3 time points) ===")
+message(paste0("Covariates: Sex, Age, alps, Disease_Duration, NP3TOT_OFF",
+               if (nzchar(ledd_term_pd)) ", LEDD" else ""))
+
+# Map region name strings to canonical Yeo-7 network labels
+extract_network <- function(region_name) {
+  dplyr::case_when(
+    grepl("Vis",         region_name) ~ "Vis",
+    grepl("SomMot",      region_name) ~ "SomMot",
+    grepl("DorsAttn",    region_name) ~ "DorsAttn",
+    grepl("SalVentAttn", region_name) ~ "SalVentAttn",
+    grepl("Limbic",      region_name) ~ "Limbic",
+    grepl("Cont",        region_name) ~ "Cont",
+    grepl("Default",     region_name) ~ "Default",
+    TRUE                              ~ "Subcortical"
+  )
+}
+
+# Use the PD-only NBR Time_Relative component as seed edges; fall back to the
+# full-cohort result when that component is absent
+nbr_source    <- nbr_result_pd
+component_key <- "Time_Relative"
+if (!component_key %in% names(nbr_source$fwe)) {
+  message("No Time_Relative component in PD fwe — falling back to full cohort.")
+  nbr_source    <- nbr_result_full
+  component_key <- grep("Time_Relative", names(nbr_source$fwe), value = TRUE)[1]
+}
+
+sig_edges   <- nbr_source$components[[component_key]][, 2:3, drop = FALSE]
+n_sig_edges <- nrow(sig_edges)
+message(sprintf("LGC: %d edges from NBR component '%s'", n_sig_edges, component_key))
+
+# Restrict to PD subjects with complete clinical covariate data
+idata_lgc <- idata_pd
+keep_rows  <- !is.na(idata_lgc$Disease_Duration) & !is.na(idata_lgc$NP3TOT_OFF)
+if (nzchar(ledd_term_pd)) keep_rows <- keep_rows & !is.na(idata_lgc$LEDD)
+idata_lgc <- idata_lgc[keep_rows, ]
+net_lgc   <- net_pd[rownames(net_pd) %in% rownames(idata_lgc), ]
+message(sprintf("PD observations for LGC: %d", nrow(idata_lgc)))
+
+# Convert (row, col) node-pair indices from NBR into flat upper-triangle column offsets
+sig_edge_cols <- vapply(seq_len(n_sig_edges), function(i) {
+  r  <- sig_edges[i, 1]; cc <- sig_edges[i, 2]
+  if (r > cc) { tmp <- r; r <- cc; cc <- tmp }
+  as.integer((r - 1L) * nnodes - r * (r - 1L) / 2L + (cc - r))
+}, integer(1L))
+
+# Shared covariate string for lavaan syntax (extended with LEDD when available)
+lgc_covariates <- "Sex + Age + alps + Disease_Duration + NP3TOT_OFF"
+if (nzchar(ledd_term_pd)) lgc_covariates <- paste(lgc_covariates, "+ LEDD")
+
+# Fit a latent growth curve model to a single connectivity edge.
+# Three model variants are attempted in order (full, base, no_var) to maximise
+# convergence rate while preserving interpretability of the slope estimate.
+fit_lgc_models <- function(edge_idx, net_data, idata, alpha = LGC_ALPHA) {
+  base_vars <- c("subj", "time", "Sex", "Age", "alps", "Disease_Duration", "NP3TOT_OFF")
+  if ("LEDD" %in% names(idata)) base_vars <- c(base_vars, "LEDD")
+
+  edge_data              <- idata
+  edge_data$time         <- idata$Time_Relative
+  edge_data$connectivity <- as.numeric(net_data[, edge_idx])
+  edge_data              <- edge_data[!is.na(edge_data$connectivity), ]
+
+  time_points <- sort(unique(edge_data$time))
+  if (length(time_points) < 3) return(NULL)
+
+  edge_data_wide <- edge_data %>%
+    select(subj, time, connectivity) %>%
+    tidyr::pivot_wider(names_from = time, values_from = connectivity, names_prefix = "t")
+
+  cov_cols       <- intersect(base_vars, names(edge_data))
+  cov_cols       <- setdiff(cov_cols, c("time", "connectivity"))
+  covariates     <- edge_data %>% select(all_of(cov_cols)) %>% distinct()
+  edge_data_wide <- merge(edge_data_wide, covariates, by = "subj")
+
+  time_cols          <- paste0("t", time_points)
+  slope_loadings     <- paste(paste0(time_points, "*", time_cols), collapse = " + ")
+  intercept_loadings <- paste(paste0("1*",         time_cols), collapse = " + ")
+  residual_cons      <- paste(paste0(time_cols, " ~~ theta*", time_cols), collapse = "\n")
+  residual_means     <- paste(paste0(time_cols, " ~ 0*1"),                collapse = "\n")
+
+  full_model <- paste0(
+    "intercept =~ ", intercept_loadings, "\n",
+    "slope     =~ ", slope_loadings,     "\n",
+    "intercept ~ ", lgc_covariates,      "\n",
+    "slope     ~ ", lgc_covariates,      "\n",
+    residual_cons, "\n", residual_means)
+
+  base_model <- paste0(
+    "intercept =~ ", intercept_loadings, "\n",
+    "slope     =~ ", slope_loadings,     "\n",
+    residual_cons, "\n", residual_means)
+
+  no_var_model <- paste0(
+    "intercept =~ ", intercept_loadings, "\n",
+    "slope     =~ ", slope_loadings,     "\n",
+    "slope ~~ 0*slope\nintercept ~~ 0*slope\n",
+    residual_cons, "\n", residual_means)
+
+  result <- NULL
+  for (model_name in c("full", "base", "no_var")) {
+    mdl <- switch(model_name, full = full_model, base = base_model, no_var = no_var_model)
+    tryCatch({
+      fit <- lavaan::growth(mdl, data = edge_data_wide, missing = "fiml", estimator = "ML")
+      if (lavaan::lavInspect(fit, "converged") &&
+          !any(lavaan::lavInspect(fit, "theta") < 0, na.rm = TRUE)) {
+        params    <- lavaan::parameterEstimates(fit)
+        slope_row <- params[params$lhs == "slope" & params$op == "~1", ]
+        if (nrow(slope_row) > 0) {
+          result <- list(
+            edge_idx          = edge_idx,
+            model_used        = model_name,
+            slope_estimate    = slope_row$est,
+            slope_se          = slope_row$se,
+            slope_ci_lower    = slope_row$ci.lower,
+            slope_ci_upper    = slope_row$ci.upper,
+            slope_z           = slope_row$z,
+            slope_pvalue      = slope_row$pvalue,
+            slope_significant = slope_row$pvalue < alpha,
+            direction         = ifelse(slope_row$est > 0, "Increase", "Decrease"),
+            n_observations    = nrow(edge_data_wide),
+            n_timepoints      = length(time_points)
+          )
+          break
+        }
+      }
+    }, error = function(e) NULL)
+  }
+  result
+}
+
+message("Fitting LGC models...")
+lgc_results <- vector("list", length(sig_edge_cols))
+for (i in seq_along(sig_edge_cols)) {
+  if (i %% 50 == 0) {
+    message(sprintf("  %d / %d (%.0f%%)", i, length(sig_edge_cols),
+                    100 * i / length(sig_edge_cols)))
+  }
+  lgc_results[[i]] <- fit_lgc_models(sig_edge_cols[i], net_lgc, idata_lgc)
+}
+lgc_results <- lgc_results[!sapply(lgc_results, is.null)]
+message(sprintf("Converged: %d / %d (%.1f%%)",
+                length(lgc_results), length(sig_edge_cols),
+                100 * length(lgc_results) / length(sig_edge_cols)))
+
+
+# ==============================================================================
+# Section 9: Results Summarisation
+# ==============================================================================
+
+# Resolve a region index to its atlas label
+get_region <- function(idx) {
+  nm <- region_names$Region_Name[region_names$Index == idx]
+  if (length(nm) == 0 || is.na(nm[1])) paste("ROI", idx) else nm[1]
+}
+
+if (length(lgc_results) > 0) {
+  summary_df <- data.frame(
+    Edge           = sapply(lgc_results, `[[`, "edge_idx"),
+    Model_Used     = sapply(lgc_results, `[[`, "model_used"),
+    Slope_Estimate = sapply(lgc_results, `[[`, "slope_estimate"),
+    Slope_SE       = sapply(lgc_results, `[[`, "slope_se"),
+    CI_Lower       = sapply(lgc_results, `[[`, "slope_ci_lower"),
+    CI_Upper       = sapply(lgc_results, `[[`, "slope_ci_upper"),
+    Z_Value        = sapply(lgc_results, `[[`, "slope_z"),
+    P_Value        = sapply(lgc_results, `[[`, "slope_pvalue"),
+    Significant    = sapply(lgc_results, `[[`, "slope_significant"),
+    Direction      = sapply(lgc_results, `[[`, "direction"),
+    N_Obs          = sapply(lgc_results, `[[`, "n_observations"),
+    stringsAsFactors = FALSE
+  )
+
+  # Annotate each edge with region labels and network assignments
+  edge_coords <- lapply(seq_len(nrow(summary_df)), function(i) {
+    matched <- which(sig_edge_cols == summary_df$Edge[i])
+    if (length(matched) > 0) {
+      j  <- matched[1]; r <- sig_edges[j, 1]; cc <- sig_edges[j, 2]
+      rA <- get_region(r); rB <- get_region(cc)
+      data.frame(Row = r, Col = cc, Region_A = rA, Region_B = rB,
+                 Network_A   = extract_network(rA),
+                 Network_B   = extract_network(rB),
+                 Connection  = paste(rA, "<->", rB),
+                 stringsAsFactors = FALSE)
+    } else {
+      data.frame(Row = NA_integer_, Col = NA_integer_,
+                 Region_A   = NA_character_, Region_B = NA_character_,
+                 Network_A  = NA_character_, Network_B = NA_character_,
+                 Connection = NA_character_,
+                 stringsAsFactors = FALSE)
+    }
+  })
+  summary_df <- cbind(do.call(rbind, edge_coords), summary_df[, -1])
+
+  write.csv(summary_df, file.path(OUTPUT_DIR, "lgc_all_results.csv"), row.names = FALSE)
+
+  sig_results <- summary_df[!is.na(summary_df$Significant) & summary_df$Significant, ]
+
+  if (nrow(sig_results) > 0) {
+    message(sprintf("\n%d / %d edges significant at alpha = %.2f",
+                    nrow(sig_results), nrow(summary_df), LGC_ALPHA))
+    print(table(sig_results$Direction))
+    write.csv(sig_results, file.path(OUTPUT_DIR, "lgc_significant_results.csv"), row.names = FALSE)
+
+    detailed_table <- sig_results %>%
+      mutate(Effect_CI = sprintf("%.4f [%.4f, %.4f]", Slope_Estimate, CI_Lower, CI_Upper)) %>%
+      select(Connection, Direction, Effect_CI, P_Value, N_Obs) %>%
+      arrange(P_Value)
+    print(knitr::kable(detailed_table, digits = 4, format = "simple"))
+  } else {
+    message(sprintf("No LGC edges significant at alpha = %.2f.", LGC_ALPHA))
+    sig_results <- data.frame()
+  }
+} else {
+  message("No LGC models converged.")
+  summary_df  <- data.frame()
+  sig_results <- data.frame()
+}
+
+
+# ==============================================================================
+# Section 10: Save All Results
+# ==============================================================================
+
+message("\n=== Saving results ===")
+save(nbr_result_full, nbr_result_pd, nbr_result_ctrl,
+     lgc_results, summary_df, sig_results,
+     file = file.path(OUTPUT_DIR, "nbr_lgc_results_corrected.RData"))
+message("Saved: nbr_lgc_results_corrected.RData")
+
+
+# ==============================================================================
+# Session Information (reproducibility record)
+# ==============================================================================
+
+sessionInfo()
